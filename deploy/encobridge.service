@@ -1,0 +1,22 @@
+[Unit]
+Description=encoBridge Agent Relay
+After=network.target
+
+[Service]
+Type=simple
+User=encobridge
+Group=encobridge
+WorkingDirectory=/opt/encoBridge
+EnvironmentFile=/etc/encobridge/relay.env
+ExecStart=/opt/encoBridge/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 19174 --workers 1
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/encoBridge/data /opt/encoBridge/storage
+
+[Install]
+WantedBy=multi-user.target

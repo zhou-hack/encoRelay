@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+data/
+storage/
+/SUMMARY.md
+.env
+*.env
+*.key
+*.pem
+*.crt
+*.db

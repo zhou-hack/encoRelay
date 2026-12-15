@@ -71,3 +71,9 @@ Interactive API docs are available at `/docs`. Run the API tests with `python -m
 ## 会话文件
 
 心跳 computer_files_version=1。签名 POST /api/v1/sessions/{session_id}/computer-files，正文为单行 UTF-8 JSON（context_id、client_message_id、name、sha256），一个 LF 和最多 16 MiB 原始文件。服务端校验摘要、绑定与幂等键，在同一事务写入文件及助手消息。历史和增量均提供 file_id、size、sha256、expires_at（秒）和 expired。使用手机已有的 GET /api/v1/files/{file_id} 下载，三天到期。旧消息和摘要保留，已下载的文件不会自动更新。
+
+## 手机本地聊天与记忆
+
+升级服务并重启后自动建表 archive_snapshots，心跳返回 archive_version=1。用户单独开启后，手机以 Bearer 身份 PUT /api/v1/devices/{device_id}/archive，正文包含递增 revision 和 archive。archive 含 chats（id、messages，每条只含 role 和 text）、profile（个人记忆文本）、skills（name、trigger、steps、notes）。电脑签名 GET /api/v1/archive?after=版本，未变化时只返回版本。此通道不创建任务或可续聊会话。
+
+每台电脑单独保存最新一份完整快照，最大 8 MiB。关闭时手机上传更高版本的 null，撤销配对时删除副本。中继数据库含明文聊天和个人记忆，请使用 HTTPS 并限制数据库和备份访问。

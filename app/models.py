@@ -167,3 +167,13 @@ class CampusSnapshot(Base):
     revision: Mapped[int]
     payload: Mapped[str]
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ArchiveSnapshot(Base):
+    __tablename__ = "archive_snapshots"
+
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"), primary_key=True)
+    credential_id: Mapped[str] = mapped_column(ForeignKey("phone_credentials.id"))
+    revision: Mapped[int]
+    payload: Mapped[str]
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

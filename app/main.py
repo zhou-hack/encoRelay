@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta, timezone
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 import qrcode
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
@@ -26,7 +27,7 @@ from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.database import Base, create_database, ensure_parent
-from app.models import CampusSnapshot, ComputerReceipt, Device, Message, PairingRequest, PhoneCredential, RelaySession, RequestReplay, StoredFile, Task, TaskEvent, TaskFile, utc_now
+from app.models import ArchiveSnapshot, CampusSnapshot, ComputerReceipt, Device, Message, PairingRequest, PhoneCredential, RelaySession, RequestReplay, StoredFile, Task, TaskEvent, TaskFile, utc_now
 
 DATABASE_URL = os.getenv("RELAY_DATABASE_URL", "sqlite:///./data/relay.db")
 PUBLIC_URL = os.getenv("RELAY_PUBLIC_URL")
@@ -457,44 +458,95 @@ class CampusUpdate(BaseModel):
 
 @app.put("/api/v1/devices/{device_id}/campus")
 async def push_campus(device_id: str, request: Request, auth=Depends(phone_auth)):
+    return await save_snapshot(device_id, request, auth, CampusUpdate, CampusSnapshot, "board")
+
+
+class ArchiveItem(BaseModel, extra="forbid"):
+    pass
+
+
+class ArchiveMessage(ArchiveItem):
+    role: Literal["user", "assistant"]
+    text: str
+
+
+class ArchiveChat(ArchiveItem):
+    id: str = Field(min_length=1, max_length=128)
+    messages: list[ArchiveMessage]
+
+
+class ArchiveSkill(ArchiveItem):
+    name: str
+    trigger: str
+    steps: list[str]
+    notes: str
+
+
+class PhoneArchive(ArchiveItem):
+    chats: list[ArchiveChat]
+    profile: str
+    skills: list[ArchiveSkill]
+
+
+class ArchiveUpdate(ArchiveItem):
+    revision: int = Field(gt=0, le=9007199254740991, strict=True)
+    archive: PhoneArchive | None
+
+
+@app.put("/api/v1/devices/{device_id}/archive")
+async def push_archive(device_id: str, request: Request, auth=Depends(phone_auth)):
+    return await save_snapshot(device_id, request, auth, ArchiveUpdate, ArchiveSnapshot, "archive")
+
+
+async def save_snapshot(device_id, request, auth, schema, table, field):
     credential, db = auth
     if credential.device_id != device_id:
         raise HTTPException(403, "Phone is not paired to this device")
     try:
-        data = CampusUpdate.model_validate_json(await read_limited_body(request))
+        data = schema.model_validate_json(await read_limited_body(request))
     except ValidationError:
-        raise HTTPException(422, "Invalid board") from None
-    payload = data.board.model_dump_json(exclude_unset=True) if data.board else "null"
+        raise HTTPException(422, "Invalid snapshot") from None
+    value = getattr(data, field)
+    payload = value.model_dump_json(exclude_unset=True) if value else "null"
     if len(payload.encode()) > 8 * 1024 * 1024:
-        raise HTTPException(413, "Board too large")
+        raise HTTPException(413, "Snapshot too large")
     db.execute(text("BEGIN IMMEDIATE"))
     db.refresh(credential)
     if credential.revoked:
         raise HTTPException(401, "Phone revoked")
-    current = db.get(CampusSnapshot, device_id)
+    current = db.get(table, device_id)
     if current:
         if current.credential_id != credential.id or data.revision < current.revision:
-            raise HTTPException(409, "Stale board")
+            raise HTTPException(409, "Stale snapshot")
         if data.revision == current.revision:
             if current.payload != payload:
                 raise HTTPException(409, "Revision conflict")
             return {"revision": data.revision}
-    db.merge(CampusSnapshot(device_id=device_id, credential_id=credential.id, revision=data.revision,
-                            payload=payload, updated_at=utc_now()))
+    db.merge(table(device_id=device_id, credential_id=credential.id, revision=data.revision,
+                   payload=payload, updated_at=utc_now()))
     db.commit()
     return {"revision": data.revision}
 
 
 @app.get("/api/v1/campus")
 async def read_campus(request: Request, response: Response, after: int = Query(default=0, ge=0), db: Session = Depends(get_db)):
+    return await read_snapshot(request, response, after, db, CampusSnapshot, "board")
+
+
+@app.get("/api/v1/archive")
+async def read_archive(request: Request, response: Response, after: int = Query(default=0, ge=0), db: Session = Depends(get_db)):
+    return await read_snapshot(request, response, after, db, ArchiveSnapshot, "archive")
+
+
+async def read_snapshot(request, response, after, db, table, field):
     device = await signed_device(request, db)
     response.headers["Cache-Control"] = "no-store"
-    row = db.get(CampusSnapshot, device.id)
+    row = db.get(table, device.id)
     if row is None:
-        return {"revision": 0, "board": None}
+        return {"revision": 0, field: None}
     if row.revision == after:
         return {"revision": after}
-    return {"revision": row.revision, "updated_at": iso(row.updated_at), "board": json.loads(row.payload)}
+    return {"revision": row.revision, "updated_at": iso(row.updated_at), field: json.loads(row.payload)}
 
 
 @app.get("/health")
@@ -581,7 +633,7 @@ def device_status(device_id: str, auth=Depends(phone_auth)):
 @app.post("/api/v1/devices/heartbeat")
 async def heartbeat(request: Request, db: Session = Depends(get_db)):
     device = await signed_device(request, db)
-    return {"device_id": device.id, "online": True, "computer_messages_version": 2, "computer_files_version": 1, "campus_version": 1, "last_seen_at": iso(device.last_seen_at)}
+    return {"device_id": device.id, "online": True, "computer_messages_version": 2, "computer_files_version": 1, "campus_version": 1, "archive_version": 1, "last_seen_at": iso(device.last_seen_at)}
 
 
 @app.get("/api/v1/devices/{device_id}/sessions")
@@ -608,6 +660,7 @@ def revoke_phone_credential(device_id: str, credential_id: str, auth=Depends(pho
         raise HTTPException(404, "Phone credential not found")
     target.revoked = True
     db.execute(delete(CampusSnapshot).where(CampusSnapshot.credential_id == target.id))
+    db.execute(delete(ArchiveSnapshot).where(ArchiveSnapshot.credential_id == target.id))
     db.commit()
     return {"credential_id": target.id, "revoked": True}
 
@@ -622,6 +675,7 @@ def revoke_device(device_id: str, auth=Depends(phone_auth)):
         raise HTTPException(404, "Device not found")
     device.authorized = False
     db.execute(delete(CampusSnapshot).where(CampusSnapshot.device_id == device_id))
+    db.execute(delete(ArchiveSnapshot).where(ArchiveSnapshot.device_id == device_id))
     db.execute(update(PhoneCredential).where(PhoneCredential.device_id == device_id).values(revoked=True))
     db.commit()
     return {"device_id": device_id, "authorized": False}

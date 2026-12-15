@@ -367,3 +367,34 @@ def test_bound_file_replay_history_integrity_and_expiry(client):
         assert main.cleanup_expired_files(db) == 1
     assert artifact(f"after_id={mid-1}")["expired"]
     assert client.get(url, headers=headers).status_code == 410
+
+
+def test_phone_archive(client):
+    device, token, key = register_device(client)
+    other, other_token, other_key = register_device(client)
+    path = f"/api/v1/devices/{device}/archive"
+    data = dict(chats=[dict(id="chat-1", messages=[dict(role="user", text="明天见")])],
+                skills=[dict(name="查课", trigger="课表", steps=["查看"], notes="")], profile="偏好中文")
+
+    def put(revision, archive, phone=token):
+        return client.put(path, headers={"Authorization": f"Bearer {phone}"}, json=dict(revision=revision, archive=archive))
+
+    def read(after=0, target=device, signer=key):
+        url = f"/api/v1/archive?after={after}"
+        return client.get(url, headers=signed_headers(signer, target, "GET", url)).json()
+
+    assert put(1, data, other_token).status_code == 403
+    assert put(1, dict(data, draft="private")).status_code == 422
+    assert put(1, dict(data, chats=[dict(id="a", messages=[dict(role="system", text="private")])])).status_code == 422
+    assert put(1, data).status_code == put(1, data).status_code == 200
+    assert read()["archive"] == data
+    assert read(1) == {"revision": 1}
+    assert read(0, other, other_key)["archive"] is None
+    assert put(1, None).status_code == 409
+    assert put(2, None).status_code == 200
+    assert put(1, data).status_code == 409
+    assert read()["archive"] is None
+    assert put(3, data).status_code == 200
+    assert client.delete(f"/api/v1/devices/{device}/authorization", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    with main.SessionLocal() as db:
+        assert db.get(main.ArchiveSnapshot, device) is None
